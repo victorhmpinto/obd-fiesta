@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Diagnóstico OBD2 - Fiesta 1.6</title>
+<style>
+:root{--bg:#0f1419;--card:#1a222b;--tx:#e8eef4;--mu:#8fa0b0;--ok:#2fbf71;--at:#f2b134;--fo:#e5484d;--ac:#3b82f6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px -apple-system,system-ui,sans-serif;padding:14px;max-width:640px;margin-inline:auto}
+h1{font-size:19px;margin:4px 0}h2{font-size:15px;margin:18px 0 8px}
+p{color:var(--mu);margin:6px 0}
+button,select{font:inherit;border:0;border-radius:10px;padding:12px;background:var(--card);color:var(--tx);width:100%}
+button.p{background:var(--ac);font-weight:600}button:disabled{opacity:.4}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.c{background:var(--card);border-radius:12px;padding:10px;border-left:5px solid #44525f}
+.c.ok{border-color:var(--ok)}.c.at{border-color:var(--at)}.c.fo{border-color:var(--fo)}
+.c small{color:var(--mu);display:block}.c b{font-size:23px}.c em{display:block;font-style:normal;font-size:12px;margin-top:3px}
+.ok em{color:var(--ok)}.at em{color:var(--at)}.fo em{color:var(--fo)}
+#log,#dtc{background:var(--card);border-radius:10px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+#log{max-height:160px;overflow:auto}
+</style>
+</head>
+<body>
+<h1>Diagnóstico OBD2 <small style="color:var(--mu)">v2</small></h1>
+<p id="st">Desconectado. Abra no navegador Bluefy, com a ignição ligada.</p>
+<div class="row"><button class="p" id="bCon">Conectar leitor</button><button id="bDemo">Simulação</button></div>
+<label><p>Condição do teste (escolha antes de parar de mexer no celular)</p>
+<select id="mode">
+<option value="idle">Marcha lenta: parado, ponto morto, pé fora</option>
+<option value="r2500">2.500 rpm parado, ponto morto</option>
+<option value="drive">Rodando (apenas grava)</option>
+<option value="off">Ignição ligada, motor desligado</option>
+</select></label>
+<div class="row"><button id="bDtc" disabled>Ler códigos de falha</button><button id="bCsv" disabled>Exportar CSV</button></div>
+<div id="dtc" hidden></div>
+<h2>Parâmetros</h2>
+<div class="g" id="grid"></div>
+<p id="ev"></p>
+<h2>Registro de comunicação</h2>
+<div id="log"></div>
+<p>Faixas típicas de motor aspirado flex, não são especificação da Ford. A página não apaga códigos. Não manuseie o celular dirigindo.</p>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const SERVICES=['0000fff0-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','000018f0-0000-1000-8000-00805f9b34fb','e7810a71-73ae-499d-8c15-faa9aef0c3f2','49535343-fe7d-4ae5-8fa9-9fafd205e455'];
+const pct=a=>a*100/255, trim=a=>(a-128)*100/128;
+const P={
+ '0C':{n:'Rotação',u:'rpm',b:2,f:(a,b)=>(a*256+b)/4,d:0},
+ '05':{n:'Temp. arrefecimento',u:'°C',b:1,f:a=>a-40,d:0},
+ '0F':{n:'Temp. ar admitido',u:'°C',b:1,f:a=>a-40,d:0},
+ '0B':{n:'Pressão coletor (MAP)',u:'kPa',b:1,f:a=>a,d:0},
+ '06':{n:'Ajuste curto (STFT)',u:'%',b:1,f:trim,d:1},
+ '07':{n:'Ajuste longo (LTFT)',u:'%',b:1,f:trim,d:1},
+ '14':{n:'Sonda lambda 1',u:'V',b:1,f:a=>a/200,d:2},
+ '15':{n:'Sonda lambda 2',u:'V',b:1,f:a=>a/200,d:2},
+ '11':{n:'Posição borboleta',u:'%',b:1,f:pct,d:1},
+ '04':{n:'Carga do motor',u:'%',b:1,f:pct,d:0},
+ '0E':{n:'Avanço ignição',u:'°',b:1,f:a=>a/2-64,d:1},
+ '0D':{n:'Velocidade',u:'km/h',b:1,f:a=>a,d:0},
+ 'V':{n:'Tensão',u:'V',d:1}
+};
+const ORDER=['0C','05','0F','0B','06','07','14','15','11','04','0E','0D','V'];
+let tx,rx,buf='',waiter=null,running=false,paused=false,demo=false,canProto=true,lastMode='';
+let rows=[],o2=[],flares=0,inFlare=false,val={};
+function log(s){const l=$('log');l.textContent=(l.textContent+s+'\n').slice(-4000);l.scrollTop=l.scrollHeight}
+function status(s){$('st').textContent=s}
+
+function onData(e){
+ buf+=new TextDecoder().decode(e.target.value);
+ if(buf.includes('>')&&waiter){const r=buf.split('>')[0];buf='';const w=waiter;waiter=null;w(r)}
+}
+let chain=Promise.resolve();
+function cmd(c,t=4000){
+ const p=chain.then(()=>raw(c,t));chain=p.catch(()=>{});return p;
+}
+async function raw(c,t){
+ if(demo)return fake(c);
+ buf='';
+ const res=new Promise((ok,no)=>{const h=setTimeout(()=>{waiter=null;no(new Error('sem resposta a '+c))},t);waiter=r=>{clearTimeout(h);ok(r)}});
+ res.catch(()=>{});
+ const data=new TextEncoder().encode(c+'\r');
+ if(tx.properties.writeWithoutResponse&&tx.writeValueWithoutResponse)await tx.writeValueWithoutResponse(data);
+ else await tx.writeValue(data);
+ return res;
+}
+const lines=r=>r.split(/[\r\n]+/).map(s=>s.replace(/\s/g,'').toUpperCase()).filter(Boolean);
+function parsePid(r,pid){
+ const head='41'+pid,n=P[pid]?P[pid].b:4;
+ for(const l of lines(r)){
+  if(l.startsWith(head)&&l.length>=4+n*2){
+   const x=[];for(let i=0;i<n;i++)x.push(parseInt(l.substr(4+i*2,2),16));
+   if(x.every(v=>!isNaN(v)))return x;
+  }
+ }
+ return null;
+}
+function decodeDtc(h){
+ const v=parseInt(h,16);
+ return 'PCBU'[v>>14]+((v>>12)&3)+h.substr(1,3);
+}
+function parseDtc(r,head,can){
+ const ls=lines(r),out=[];
+ const take=s=>{for(let i=0;i+4<=s.length;i+=4){const h=s.substr(i,4);if(/^[0-9A-F]{4}$/.test(h)&&h!=='0000')out.push(decodeDtc(h))}};
+ if(can){
+  const multi=ls.filter(l=>/^[0-9A-F]:/.test(l));
+  const msgs=multi.length?[multi.map(l=>l.slice(2)).join('')]:ls;
+  for(const m of msgs)if(m.startsWith(head)){const c=parseInt(m.substr(2,2),16);take(m.substr(4,c*4))}
+ }else for(const l of ls)if(l.startsWith(head))take(l.slice(2));
+ return [...new Set(out)];
+}
+
+async function findChars(server){
+ for(const s of await server.getPrimaryServices()){
+  const cs=await s.getCharacteristics();
+  const n=cs.find(c=>c.properties.notify||c.properties.indicate);
+  const w=cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
+  if(n&&w){rx=n;tx=w;log('Serviço '+s.uuid);return}
+ }
+ throw new Error('serviço do leitor não reconhecido');
+}
+let supported=[],session=0;
+function reset(){
+ session++;running=false;paused=false;rows=[];o2=[];val={};flares=0;inFlare=false;supported=[];window.dtcText='';
+ $('dtc').hidden=true;$('dtc').textContent='';$('ev').textContent='';
+ $('bCon').disabled=$('bDemo').disabled=false;$('bDtc').disabled=$('bCsv').disabled=true;
+ $('bDemo').textContent='Simulação';demo=false;render();
+}
+function stopSim(){if(demo){reset();status('Simulação encerrada.')}}
+async function init(){
+ for(const c of ['ATZ','ATE0','ATL0','ATS0','ATH0','ATSP0']){log(c+' → '+lines(await cmd(c,6000)).join(' '))}
+ status('Procurando a central do carro...');
+ let r=await cmd('0100',15000);log('0100 → '+lines(r).join(' '));
+ if(!parsePid(r,'00'))throw new Error('a central não respondeu. Confira ignição e encaixe do leitor');
+ const pn=lines(await cmd('ATDPN')).join('').replace(/^A/,'');
+ canProto=parseInt(pn,16)>=6;log('Protocolo '+pn);
+ supported=[];
+ for(const base of [0,32]){
+  const k=base.toString(16).padStart(2,'0').toUpperCase();
+  if(base&&!supported.includes('20'))break;
+  const x=parsePid(base?await cmd('01'+k,8000):r,k);
+  if(!x)break;
+  x.forEach((byte,i)=>{for(let b=0;b<8;b++)if(byte&(128>>b))supported.push((base+i*8+b+1).toString(16).padStart(2,'0').toUpperCase())});
+ }
+}
+async function connect(){
+ stopSim();
+ if(!navigator.bluetooth){status('Este navegador não tem Bluetooth. No iPhone, abra a página no Bluefy.');return}
+ try{
+  const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SERVICES});
+  status('Conectando a '+(dev.name||'leitor')+'...');
+  dev.addEventListener('gattserverdisconnected',()=>{running=false;status('Leitor desconectado. Os dados gravados foram mantidos.');$('bCon').disabled=$('bDemo').disabled=false;$('bDtc').disabled=true});
+  const server=await dev.gatt.connect();
+  await findChars(server);
+  await rx.startNotifications();
+  rx.addEventListener('characteristicvaluechanged',onData);
+  await start(false);
+ }catch(e){status('Falha: '+e.message);log(e.message)}
+}
+async function start(isDemo){
+ reset();demo=isDemo;const id=session;
+ await init();
+ if(id!==session)return;
+ running=true;$('bCon').disabled=!isDemo;$('bDemo').disabled=!isDemo;$('bDtc').disabled=$('bCsv').disabled=false;
+ if(isDemo)$('bDemo').textContent='Parar simulação';
+ status(demo?'SIMULAÇÃO: valores fictícios.':'Conectado. Lendo...');
+ try{navigator.wakeLock&&await navigator.wakeLock.request('screen')}catch(e){}
+ loop(id);
+}
+async function loop(sid){
+ let errs=0;
+ while(running&&sid===session){
+  try{
+   const mode=$('mode').value;
+   if(mode!==lastMode){o2=[];lastMode=mode}
+   const now={};
+   for(const id of ORDER){
+    if(!running||paused||sid!==session)break;
+    if(id==='V'){const m=lines(await cmd('ATRV')).join('').match(/\d+\.\d+/);if(m)now.V=+m[0];continue}
+    if(!supported.includes(id))continue;
+    const x=parsePid(await cmd('01'+id),id);
+    if(x)now[id]=P[id].f(...x);
+   }
+   if(sid!==session)break;
+   if(!paused&&Object.keys(now).length){
+    val=now;
+    if(now['14']!==undefined){o2.push(now['14']);if(o2.length>20)o2.shift()}
+    const high=mode==='idle'&&now['0C']>1300&&!now['0D'];
+    if(high&&!inFlare)flares++;inFlare=high;
+    rows.push({t:new Date().toISOString(),mode,...now});
+    if(rows.length>20000)rows.shift();
+    render();
+   }
+   errs=0;
+  }catch(e){log(e.message);if(++errs>5){running=false;status('Comunicação perdida. Recarregue a página.')}}
+  await new Promise(r=>setTimeout(r,demo?400:150));
+ }
+}
+const band=(v,a,b,c,d,low,high)=>v>=a&&v<=b?['ok','OK']:v>=c&&v<=d?['at','Atenção: '+(v<a?low:high)]:['fo','Fora: '+(v<c?low:high)];
+function judge(id,v,mode,s){
+ const rpm=s['0C'],temp=s['05'],on=rpm>400,warm=temp>=80,steady=(mode==='idle'||mode==='r2500')&&on;
+ switch(id){
+  case 'V':
+   if(mode==='off')return on?['','Motor está ligado']:band(v,12.4,12.9,12.1,13.1,'bateria fraca','carga residual ou motor ligado');
+   return on?band(v,13.5,14.7,13.0,15.0,'carga baixa','carga alta'):['',''];
+  case '05':
+   if(v>110)return['fo','Fora: superaquecendo, pare e desligue'];
+   if(!on)return['',''];
+   if(v<75)return['at','Aquecendo. Se não subir: termostática'];
+   return band(v,85,105,75,110,'abaixo do ideal','quente');
+  case '0C':
+   if(!warm||!on)return['','Avaliado com motor quente'];
+   if(mode==='idle')return s['0D']?['','Carro em movimento']:band(v,750,950,700,1100,'lenta baixa','lenta alta');
+   if(mode==='r2500')return band(v,2300,2700,2000,3000,'acelere um pouco','alivie um pouco');
+   return['',''];
+  case '0B':
+   return mode==='idle'&&warm&&on&&!s['0D']?band(v,28,40,22,48,'muito baixa','alta: entrada de ar ou mecânica'):['','Avaliado em lenta quente'];
+  case '06':case '07':
+   return steady&&warm?band(v,-10,10,-20,20,'mistura rica','mistura pobre'):['','Avaliado com motor quente parado'];
+  case '14':{
+   if(!steady||!warm||o2.length<15)return['','Coletando amostras...'];
+   const lo=Math.min(...o2),hi=Math.max(...o2);
+   if(lo<0.3&&hi>0.6)return['ok','OK: oscilando'];
+   return['at','Pouca oscilação ('+lo.toFixed(2)+' a '+hi.toFixed(2)+'). Conferir']}
+  case '11':return mode==='idle'?['','Com pé fora deve ficar sempre igual']:['',''];
+  default:return['',''];
+ }
+}
+function render(){
+ const mode=$('mode').value;
+ $('grid').innerHTML=ORDER.map(id=>{
+  const p=P[id],v=val[id];
+  if(v===undefined)return`<div class="c"><small>${p.n}</small><b>–</b><em>Não informado</em></div>`;
+  const[c,m]=judge(id,v,mode,val);
+  return`<div class="c ${c}"><small>${p.n}</small><b>${v.toFixed(p.d)}</b> ${p.u}<em>${m}</em></div>`}).join('');
+ $('ev').textContent=`${rows.length} leituras gravadas. Picos de lenta acima de 1.300 rpm: ${flares}.`;
+}
+async function readDtc(){
+ const box=$('dtc');box.hidden=false;box.textContent='Lendo...';paused=true;
+ try{
+  const m=parsePid(await cmd('0101',8000),'01');
+  const s=parseDtc(await cmd('03',10000),'43',canProto),p=parseDtc(await cmd('07',10000),'47',canProto);
+  box.textContent=`Luz de injeção: ${m?(m[0]&128?'ACESA':'apagada'):'não informado'}\nCódigos armazenados: ${s.join(', ')||'nenhum retornado'}\nCódigos pendentes: ${p.join(', ')||'nenhum retornado'}`;
+  window.dtcText=box.textContent;
+ }catch(e){box.textContent='Falha: '+e.message}
+ paused=false;
+}
+function csvText(){
+ const k=ORDER;
+ const head=['hora','condicao',...k.map(i=>P[i].n+' ('+P[i].u+')')].join(';');
+ const body=rows.map(r=>[r.t,r.mode,...k.map(i=>r[i]===undefined?'':r[i].toFixed(P[i].d).replace('.',','))].join(';'));
+ return (window.dtcText?window.dtcText.replace(/^/gm,'# ')+'\n':'')+[head,...body].join('\n');
+}
+async function exportCsv(){
+ const text=csvText(),file=new File(['﻿'+text],'obd-fiesta.csv',{type:'text/csv'});
+ try{if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file]});return}}catch(e){if(e.name==='AbortError')return}
+ try{await navigator.clipboard.writeText(text);status('CSV copiado. Cole na conversa ou em Notas.')}
+ catch(e){const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;a.click()}
+}
+function fake(c){
+ const h=v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0').toUpperCase();
+ if(c.startsWith('AT'))return c==='ATRV'?'14.1V':c==='ATDPN'?'A6':'OK';
+ if(c==='0100')return'4100BE3EB811';if(c==='0120')return'412000000000';
+ if(c==='0101')return'410181000000';if(c==='03')return'43010171';if(c==='07')return'4700';
+ const r=(1650+Math.random()*80)*4;
+ const m={'0C':h(Math.floor(r/256))+h(r%256),'05':h(132),'0F':h(72),'0B':h(47),'06':h(142),'07':h(140),'14':h(Math.random()*180),'15':h(90),'11':h(36),'04':h(60),'0E':h(150),'0D':'00'};
+ return'41'+c.slice(2)+(m[c.slice(2)]||'00');
+}
+$('bCon').onclick=connect;
+$('bDemo').onclick=()=>demo?stopSim():start(true);
+$('bDtc').onclick=readDtc;
+$('bCsv').onclick=exportCsv;
+$('mode').onchange=()=>{o2=[]};
+render();
+</script>
+</body>
+</html>
