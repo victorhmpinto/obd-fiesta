@@ -23,7 +23,7 @@ button.p{background:var(--ac);font-weight:600}button:disabled{opacity:.4}
 </style>
 </head>
 <body>
-<h1>Diagnóstico OBD2 <small style="color:var(--mu)">v2</small></h1>
+<h1>Diagnóstico OBD2 <small style="color:var(--mu)">v3</small></h1>
 <p id="st">Desconectado. Abra no navegador Bluefy, com a ignição ligada.</p>
 <div class="row"><button class="p" id="bCon">Conectar leitor</button><button id="bDemo">Simulação</button></div>
 <label><p>Condição do teste (escolha antes de parar de mexer no celular)</p>
@@ -35,6 +35,12 @@ button.p{background:var(--ac);font-weight:600}button:disabled{opacity:.4}
 </select></label>
 <div class="row"><button id="bDtc" disabled>Ler códigos de falha</button><button id="bCsv" disabled>Exportar CSV</button></div>
 <div id="dtc" hidden></div>
+<div class="row"><button id="bOld" hidden>Exportar cópia salva</button></div>
+<h2>Marcar sintoma</h2>
+<p>Toque no momento em que acontecer (passageiro, ou com o carro parado).</p>
+<div class="row" id="marks"><button data-m="giro subiu" disabled>Giro subiu</button><button data-m="tranco" disabled>Tranco</button><button data-m="batida" disabled>Batida</button><button data-m="morreu" disabled>Morreu</button></div>
+<p id="mk"></p>
+<p id="info"></p>
 <h2>Parâmetros</h2>
 <div class="g" id="grid"></div>
 <p id="ev"></p>
@@ -59,9 +65,18 @@ const P={
  '04':{n:'Carga do motor',u:'%',b:1,f:pct,d:0},
  '0E':{n:'Avanço ignição',u:'°',b:1,f:a=>a/2-64,d:1},
  '0D':{n:'Velocidade',u:'km/h',b:1,f:a=>a,d:0},
- 'V':{n:'Tensão',u:'V',d:1}
+ 'V':{n:'Tensão',u:'V',d:1},
+ '03':{n:'Malha de combustível',u:'',b:2,f:a=>a,d:0},
+ 'TT':{n:'Ajuste total (curto+longo)',u:'%',d:1},
+ '45':{n:'Borboleta relativa',u:'%',b:1,f:pct,d:1},
+ '49':{n:'Pedal do acelerador',u:'%',b:1,f:pct,d:1}
 };
-const ORDER=['0C','05','0F','0B','06','07','14','15','11','04','0E','0D','V'];
+const LOOP={1:'Aberta (frio)',2:'Fechada',4:'Aberta (carga/desacel.)',8:'Aberta (FALHA)',16:'Fechada (com falha)'};
+const fmt=(id,v)=>id==='03'?(LOOP[v]||'Código '+v):v.toFixed(P[id].d);
+const two=(a,b)=>a*256+b;
+const ONCE={'52':{n:'Etanol no combustível',u:'%',b:1,f:pct},'21':{n:'Distância com luz acesa',u:'km',b:2,f:two},'31':{n:'Distância desde que apagaram códigos',u:'km',b:2,f:two},'30':{n:'Aquecimentos desde que apagaram códigos',u:'',b:1,f:a=>a}};
+const FAST=['0C','06','14','11','45','49','0B','0D','03'];
+const ORDER=['0C','05','0F','0B','03','06','07','TT','14','15','11','45','49','04','0E','0D','V'];
 let tx,rx,buf='',waiter=null,running=false,paused=false,demo=false,canProto=true,lastMode='';
 let rows=[],o2=[],flares=0,inFlare=false,val={};
 function log(s){const l=$('log');l.textContent=(l.textContent+s+'\n').slice(-4000);l.scrollTop=l.scrollHeight}
@@ -87,7 +102,7 @@ async function raw(c,t){
 }
 const lines=r=>r.split(/[\r\n]+/).map(s=>s.replace(/\s/g,'').toUpperCase()).filter(Boolean);
 function parsePid(r,pid){
- const head='41'+pid,n=P[pid]?P[pid].b:4;
+ const head='41'+pid,n=(P[pid]||ONCE[pid]||{b:4}).b;
  for(const l of lines(r)){
   if(l.startsWith(head)&&l.length>=4+n*2){
    const x=[];for(let i=0;i<n;i++)x.push(parseInt(l.substr(4+i*2,2),16));
@@ -120,12 +135,37 @@ async function findChars(server){
  }
  throw new Error('serviço do leitor não reconhecido');
 }
-let supported=[],session=0;
+let supported=[],session=0,info=[];
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v);return true}catch(e){return false}},del(k){try{localStorage.removeItem(k)}catch(e){}}};
+function save(){
+ if(demo||!rows.length)return;
+ let n=Math.min(rows.length,12000);
+ while(n>50&&!store.set('obd_cur',csvText(rows.slice(-n))))n=Math.floor(n/2);
+ showOld();
+}
+function rotate(){const c=store.get('obd_cur');if(c){store.del('obd_prev');if(store.set('obd_prev',c))store.del('obd_cur')}}
+const oldCopy=()=>(rows.length&&!demo)?store.get('obd_prev'):(store.get('obd_cur')||store.get('obd_prev'));
+function showOld(){$('bOld').hidden=!oldCopy()}
+const markBtns=()=>document.querySelectorAll('#marks button');
+function mark(m){
+ if(!running)return;
+ rows.push({...val,t:stamp(),mode:$('mode').value,mark:m});
+ $('mk').textContent='Marcado "'+m+'" às '+new Date().toLocaleTimeString('pt-BR');
+ save();
+}
+async function readOnce(){
+ info=[];
+ for(const[id,p]of Object.entries(ONCE)){
+  if(!supported.includes(id))continue;
+  try{const x=parsePid(await cmd('01'+id),id);if(x)info.push(p.n+': '+p.f(...x).toFixed(0)+' '+p.u)}catch(e){log(e.message)}
+ }
+ $('info').textContent=info.join(' | ');
+}
 function reset(){
- session++;running=false;paused=false;rows=[];o2=[];val={};flares=0;inFlare=false;supported=[];window.dtcText='';
+ save();session++;info=[];$('mk').textContent=$('info').textContent='';running=false;paused=false;rows=[];o2=[];val={};flares=0;inFlare=false;supported=[];window.dtcText='';
  $('dtc').hidden=true;$('dtc').textContent='';$('ev').textContent='';
  $('bCon').disabled=$('bDemo').disabled=false;$('bDtc').disabled=$('bCsv').disabled=true;
- $('bDemo').textContent='Simulação';demo=false;render();
+ $('bDemo').textContent='Simulação';demo=false;markBtns().forEach(b=>b.disabled=true);render();showOld();
 }
 function stopSim(){if(demo){reset();status('Simulação encerrada.')}}
 async function init(){
@@ -136,9 +176,9 @@ async function init(){
  const pn=lines(await cmd('ATDPN')).join('').replace(/^A/,'');
  canProto=parseInt(pn,16)>=6;log('Protocolo '+pn);
  supported=[];
- for(const base of [0,32]){
+ for(const base of [0,32,64]){
   const k=base.toString(16).padStart(2,'0').toUpperCase();
-  if(base&&!supported.includes('20'))break;
+  if(base&&!supported.includes(base.toString(16).toUpperCase()))break;
   const x=parsePid(base?await cmd('01'+k,8000):r,k);
   if(!x)break;
   x.forEach((byte,i)=>{for(let b=0;b<8;b++)if(byte&(128>>b))supported.push((base+i*8+b+1).toString(16).padStart(2,'0').toUpperCase())});
@@ -150,7 +190,7 @@ async function connect(){
  try{
   const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SERVICES});
   status('Conectando a '+(dev.name||'leitor')+'...');
-  dev.addEventListener('gattserverdisconnected',()=>{running=false;status('Leitor desconectado. Os dados gravados foram mantidos.');$('bCon').disabled=$('bDemo').disabled=false;$('bDtc').disabled=true});
+  dev.addEventListener('gattserverdisconnected',()=>{save();running=false;markBtns().forEach(b=>b.disabled=true);status('Leitor desconectado. Exporte antes de reconectar.');$('bCon').disabled=$('bDemo').disabled=false;$('bDtc').disabled=true});
   const server=await dev.gatt.connect();
   await findChars(server);
   await rx.startNotifications();
@@ -162,35 +202,43 @@ async function start(isDemo){
  reset();demo=isDemo;const id=session;
  await init();
  if(id!==session)return;
- running=true;$('bCon').disabled=!isDemo;$('bDemo').disabled=!isDemo;$('bDtc').disabled=$('bCsv').disabled=false;
+ await readOnce();
+ if(id!==session)return;
+ if(!isDemo)rotate();
+ running=true;markBtns().forEach(b=>b.disabled=false);$('bCon').disabled=!isDemo;$('bDemo').disabled=!isDemo;$('bDtc').disabled=$('bCsv').disabled=false;
  if(isDemo)$('bDemo').textContent='Parar simulação';
  status(demo?'SIMULAÇÃO: valores fictícios.':'Conectado. Lendo...');
  try{navigator.wakeLock&&await navigator.wakeLock.request('screen')}catch(e){}
  loop(id);
 }
 async function loop(sid){
- let errs=0;
+ let errs=0,cycle=0,lastSave=Date.now();
  while(running&&sid===session){
   try{
    const mode=$('mode').value;
    if(mode!==lastMode){o2=[];lastMode=mode}
-   const now={};
+   const now={},full=cycle++%4===0;
+   if(!full)for(const k of ORDER)if(!FAST.includes(k)&&val[k]!==undefined)now[k]=val[k];
    for(const id of ORDER){
     if(!running||paused||sid!==session)break;
+    if(id==='TT'||(!full&&!FAST.includes(id)))continue;
     if(id==='V'){const m=lines(await cmd('ATRV')).join('').match(/\d+\.\d+/);if(m)now.V=+m[0];continue}
     if(!supported.includes(id))continue;
     const x=parsePid(await cmd('01'+id),id);
     if(x)now[id]=P[id].f(...x);
    }
    if(sid!==session)break;
+   if(now['06']!==undefined&&now['07']!==undefined)now.TT=now['06']+now['07'];else delete now.TT;
    if(!paused&&Object.keys(now).length){
     val=now;
-    if(now['14']!==undefined){o2.push(now['14']);if(o2.length>20)o2.shift()}
+    if(now['03']!==undefined&&!(now['03']&18))o2=[];
+    else if(now['14']!==undefined){o2.push(now['14']);if(o2.length>20)o2.shift()}
     const high=mode==='idle'&&now['0C']>1300&&!now['0D'];
     if(high&&!inFlare)flares++;inFlare=high;
-    rows.push({t:new Date().toISOString(),mode,...now});
+    rows.push({t:stamp(),mode,...now});
     if(rows.length>20000)rows.shift();
     render();
+    if(Date.now()-lastSave>10000){lastSave=Date.now();save()}
    }
    errs=0;
   }catch(e){log(e.message);if(++errs>5){running=false;status('Comunicação perdida. Recarregue a página.')}}
@@ -200,7 +248,9 @@ async function loop(sid){
 const band=(v,a,b,c,d,low,high)=>v>=a&&v<=b?['ok','OK']:v>=c&&v<=d?['at','Atenção: '+(v<a?low:high)]:['fo','Fora: '+(v<c?low:high)];
 function judge(id,v,mode,s){
  const rpm=s['0C'],temp=s['05'],on=rpm>400,warm=temp>=80,steady=(mode==='idle'||mode==='r2500')&&on;
+ if(['06','07','TT','14'].includes(id)&&s['03']!==undefined&&!(s['03']&18))return['','Malha aberta: não avaliar agora'];
  switch(id){
+  case '03':return v===2?['ok','OK']:v===8||v===16?['fo','Fora: falha indicada pela central']:['','Normal a frio, em carga ou desaceleração'];
   case 'V':
    if(mode==='off')return on?['','Motor está ligado']:band(v,12.4,12.9,12.1,13.1,'bateria fraca','carga residual ou motor ligado');
    return on?band(v,13.5,14.7,13.0,15.0,'carga baixa','carga alta'):['',''];
@@ -216,7 +266,7 @@ function judge(id,v,mode,s){
    return['',''];
   case '0B':
    return mode==='idle'&&warm&&on&&!s['0D']?band(v,28,40,22,48,'muito baixa','alta: entrada de ar ou mecânica'):['','Avaliado em lenta quente'];
-  case '06':case '07':
+  case '06':case '07':case 'TT':
    return steady&&warm?band(v,-10,10,-20,20,'mistura rica','mistura pobre'):['','Avaliado com motor quente parado'];
   case '14':{
    if(!steady||!warm||o2.length<15)return['','Coletando amostras...'];
@@ -233,7 +283,7 @@ function render(){
   const p=P[id],v=val[id];
   if(v===undefined)return`<div class="c"><small>${p.n}</small><b>–</b><em>Não informado</em></div>`;
   const[c,m]=judge(id,v,mode,val);
-  return`<div class="c ${c}"><small>${p.n}</small><b>${v.toFixed(p.d)}</b> ${p.u}<em>${m}</em></div>`}).join('');
+  return`<div class="c ${c}"><small>${p.n}</small><b${id==='03'?' style="font-size:15px"':''}>${fmt(id,v)}</b> ${p.u}<em>${m}</em></div>`}).join('');
  $('ev').textContent=`${rows.length} leituras gravadas. Picos de lenta acima de 1.300 rpm: ${flares}.`;
 }
 async function readDtc(){
@@ -242,37 +292,57 @@ async function readDtc(){
   const m=parsePid(await cmd('0101',8000),'01');
   const s=parseDtc(await cmd('03',10000),'43',canProto),p=parseDtc(await cmd('07',10000),'47',canProto);
   box.textContent=`Luz de injeção: ${m?(m[0]&128?'ACESA':'apagada'):'não informado'}\nCódigos armazenados: ${s.join(', ')||'nenhum retornado'}\nCódigos pendentes: ${p.join(', ')||'nenhum retornado'}`;
+  box.textContent+='\n'+await freeze();
   window.dtcText=box.textContent;
+  save();
  }catch(e){box.textContent='Falha: '+e.message}
  paused=false;
 }
-function csvText(){
- const k=ORDER;
- const head=['hora','condicao',...k.map(i=>P[i].n+' ('+P[i].u+')')].join(';');
- const body=rows.map(r=>[r.t,r.mode,...k.map(i=>r[i]===undefined?'':r[i].toFixed(P[i].d).replace('.',','))].join(';'));
- return (window.dtcText?window.dtcText.replace(/^/gm,'# ')+'\n':'')+[head,...body].join('\n');
+async function freeze(){
+ const get=async(id,n)=>{const head='42'+id+'00';for(const l of lines(await cmd('02'+id+'00',6000)))if(l.startsWith(head)&&l.length>=6+n*2){const x=[];for(let i=0;i<n;i++)x.push(parseInt(l.substr(6+i*2,2),16));return x}return null};
+ try{
+  const c=await get('02',2);
+  if(!c||!(c[0]||c[1]))return'Dados congelados: nenhum retornado';
+  const out=['Dados congelados do código '+decodeDtc(c.map(v=>v.toString(16).padStart(2,'0')).join('').toUpperCase())+':'];
+  for(const id of ['03','04','05','06','07','0B','0C','0D','11']){
+   try{const x=await get(id,P[id].b);if(x){const v=P[id].f(...x);out.push('  '+P[id].n+': '+fmt(id,v)+' '+P[id].u)}}catch(e){log(e.message)}
+  }
+  return out.join('\n');
+ }catch(e){return'Dados congelados: falha ('+e.message+')'}
 }
-async function exportCsv(){
- const text=csvText(),file=new File(['﻿'+text],'obd-fiesta.csv',{type:'text/csv'});
+function stamp(){const d=new Date(),z=(n,l=2)=>String(n).padStart(l,'0');return`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}.${z(d.getMilliseconds(),3)}`}
+function csvText(list=rows){
+ const k=ORDER;
+ const head=['hora local','condicao','marcacao',...k.map(i=>P[i].n+(P[i].u?' ('+P[i].u+')':''))].join(';');
+ const body=list.map(r=>[r.t,r.mode,r.mark||'',...k.map(i=>r[i]===undefined?'':i==='03'?fmt(i,r[i]):fmt(i,r[i]).replace('.',','))].join(';'));
+ const notes=[window.dtcText,...info].filter(Boolean).join('\n');
+ return (notes?notes.replace(/^/gm,'# ')+'\n':'')+[head,...body].join('\n');
+}
+async function exportCsv(saved){
+ const text=typeof saved==='string'?saved:csvText(),file=new File(['﻿'+text],'obd-fiesta.csv',{type:'text/csv'});
  try{if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file]});return}}catch(e){if(e.name==='AbortError')return}
  try{await navigator.clipboard.writeText(text);status('CSV copiado. Cole na conversa ou em Notas.')}
  catch(e){const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;a.click()}
 }
 function fake(c){
  const h=v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0').toUpperCase();
+ if(c.startsWith('02'))return c==='020200'?'4202000171':'42'+c.slice(2,4)+'00'+({'03':'0200','0C':'1A00','05':'82','0B':'30'}[c.slice(2,4)]||'80');
  if(c.startsWith('AT'))return c==='ATRV'?'14.1V':c==='ATDPN'?'A6':'OK';
- if(c==='0100')return'4100BE3EB811';if(c==='0120')return'412000000000';
+ if(c==='0100')return'4100BE3EB811';if(c==='0120')return'412080018001';if(c==='0140')return'414008804000';
  if(c==='0101')return'410181000000';if(c==='03')return'43010171';if(c==='07')return'4700';
  const r=(1650+Math.random()*80)*4;
- const m={'0C':h(Math.floor(r/256))+h(r%256),'05':h(132),'0F':h(72),'0B':h(47),'06':h(142),'07':h(140),'14':h(Math.random()*180),'15':h(90),'11':h(36),'04':h(60),'0E':h(150),'0D':'00'};
+ const m={'03':'0200','45':h(12),'49':h(0),'52':h(235),'21':'0020','31':'0150','30':'0C','0C':h(Math.floor(r/256))+h(r%256),'05':h(132),'0F':h(72),'0B':h(47),'06':h(142),'07':h(140),'14':h(Math.random()*180),'15':h(90),'11':h(36),'04':h(60),'0E':h(150),'0D':'00'};
  return'41'+c.slice(2)+(m[c.slice(2)]||'00');
 }
 $('bCon').onclick=connect;
 $('bDemo').onclick=()=>demo?stopSim():start(true);
 $('bDtc').onclick=readDtc;
-$('bCsv').onclick=exportCsv;
+$('bCsv').onclick=()=>exportCsv();
+$('bOld').onclick=()=>exportCsv(oldCopy());
+markBtns().forEach(b=>b.onclick=()=>mark(b.dataset.m));
+addEventListener('pagehide',save);document.addEventListener('visibilitychange',()=>{if(document.hidden)save()});
 $('mode').onchange=()=>{o2=[]};
-render();
+render();showOld();
 </script>
 </body>
 </html>
