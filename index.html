@@ -23,7 +23,7 @@ button.p{background:var(--ac);font-weight:600}button:disabled{opacity:.4}
 </style>
 </head>
 <body>
-<h1>Diagnóstico OBD2 <small style="color:var(--mu)">v3</small></h1>
+<h1>Diagnóstico OBD2 <small style="color:var(--mu)">v4</small></h1>
 <p id="st">Desconectado. Abra no navegador Bluefy, com a ignição ligada.</p>
 <div class="row"><button class="p" id="bCon">Conectar leitor</button><button id="bDemo">Simulação</button></div>
 <label><p>Condição do teste (escolha antes de parar de mexer no celular)</p>
@@ -71,12 +71,21 @@ const P={
  '45':{n:'Borboleta relativa',u:'%',b:1,f:pct,d:1},
  '49':{n:'Pedal do acelerador',u:'%',b:1,f:pct,d:1}
 };
+Object.assign(P,{
+ '24':{n:'Lambda banda larga (PID 24)',u:'λ',b:4,f:(a,b)=>(a*256+b)*2/65536,d:3},
+ '34':{n:'Lambda banda larga (PID 34)',u:'λ',b:4,f:(a,b)=>(a*256+b)*2/65536,d:3},
+ '44':{n:'Lambda comandado',u:'λ',b:2,f:(a,b)=>(a*256+b)*2/65536,d:3},
+ '4C':{n:'Borboleta comandada pela central',u:'%',b:1,f:pct,d:1},
+ '47':{n:'Borboleta absoluta B',u:'%',b:1,f:pct,d:1},
+ '4A':{n:'Pedal do acelerador E',u:'%',b:1,f:pct,d:1}
+});
+const RAW=['06','07','11'];
 const LOOP={1:'Aberta (frio)',2:'Fechada',4:'Aberta (carga/desacel.)',8:'Aberta (FALHA)',16:'Fechada (com falha)'};
 const fmt=(id,v)=>id==='03'?(LOOP[v]||'Código '+v):v.toFixed(P[id].d);
 const two=(a,b)=>a*256+b;
 const ONCE={'52':{n:'Etanol no combustível',u:'%',b:1,f:pct},'21':{n:'Distância com luz acesa',u:'km',b:2,f:two},'31':{n:'Distância desde que apagaram códigos',u:'km',b:2,f:two},'30':{n:'Aquecimentos desde que apagaram códigos',u:'',b:1,f:a=>a}};
-const FAST=['0C','06','14','11','45','49','0B','0D','03'];
-const ORDER=['0C','05','0F','0B','03','06','07','TT','14','15','11','45','49','04','0E','0D','V'];
+const FAST=['0C','06','07','14','24','34','44','11','47','4C','45','49','4A','0B','0D','03'];
+const ORDER=['0C','05','0F','0B','03','06','07','TT','14','15','24','34','44','11','47','4C','45','49','4A','04','0E','0D','V'];
 let tx,rx,buf='',waiter=null,running=false,paused=false,demo=false,canProto=true,lastMode='';
 let rows=[],o2=[],flares=0,inFlare=false,val={};
 function log(s){const l=$('log');l.textContent=(l.textContent+s+'\n').slice(-4000);l.scrollTop=l.scrollHeight}
@@ -160,6 +169,8 @@ async function readOnce(){
   try{const x=parsePid(await cmd('01'+id),id);if(x)info.push(p.n+': '+p.f(...x).toFixed(0)+' '+p.u)}catch(e){log(e.message)}
  }
  $('info').textContent=info.join(' | ');
+ info.push('PIDs suportados: '+supported.join(' '));
+ for(const c of ['0113','011D'])if(supported.includes(c.slice(2))){try{info.push('Resposta '+c+': '+lines(await cmd(c)).join(' | '))}catch(e){log(e.message)}}
 }
 function reset(){
  save();session++;info=[];$('mk').textContent=$('info').textContent='';running=false;paused=false;rows=[];o2=[];val={};flares=0;inFlare=false;supported=[];window.dtcText='';
@@ -224,7 +235,8 @@ async function loop(sid){
     if(id==='TT'||(!full&&!FAST.includes(id)))continue;
     if(id==='V'){const m=lines(await cmd('ATRV')).join('').match(/\d+\.\d+/);if(m)now.V=+m[0];continue}
     if(!supported.includes(id))continue;
-    const x=parsePid(await cmd('01'+id),id);
+    const resp=await cmd('01'+id),x=parsePid(resp,id);
+    if(RAW.includes(id))now['raw'+id]=lines(resp).join(' | ');
     if(x)now[id]=P[id].f(...x);
    }
    if(sid!==session)break;
@@ -248,7 +260,7 @@ async function loop(sid){
 const band=(v,a,b,c,d,low,high)=>v>=a&&v<=b?['ok','OK']:v>=c&&v<=d?['at','Atenção: '+(v<a?low:high)]:['fo','Fora: '+(v<c?low:high)];
 function judge(id,v,mode,s){
  const rpm=s['0C'],temp=s['05'],on=rpm>400,warm=temp>=80,steady=(mode==='idle'||mode==='r2500')&&on;
- if(['06','07','TT','14'].includes(id)&&s['03']!==undefined&&!(s['03']&18))return['','Malha aberta: não avaliar agora'];
+ if(['06','07','TT','14','24','34'].includes(id)&&s['03']!==undefined&&!(s['03']&18))return['','Malha aberta: não avaliar agora'];
  switch(id){
   case '03':return v===2?['ok','OK']:v===8||v===16?['fo','Fora: falha indicada pela central']:['','Normal a frio, em carga ou desaceleração'];
   case 'V':
@@ -273,13 +285,15 @@ function judge(id,v,mode,s){
    const lo=Math.min(...o2),hi=Math.max(...o2);
    if(lo<0.3&&hi>0.6)return['ok','OK: oscilando'];
    return['at','Pouca oscilação ('+lo.toFixed(2)+' a '+hi.toFixed(2)+'). Conferir']}
+  case '24':case '34':
+   return steady&&warm&&(s['03']===undefined||s['03']===2)?band(v,0.97,1.03,0.92,1.08,'rica','pobre'):['','Avaliado em malha fechada, parado'];
   case '11':return mode==='idle'?['','Com pé fora deve ficar sempre igual']:['',''];
   default:return['',''];
  }
 }
 function render(){
  const mode=$('mode').value;
- $('grid').innerHTML=ORDER.map(id=>{
+ $('grid').innerHTML=ORDER.filter(id=>!supported.length||id==='V'||id==='TT'||supported.includes(id)).map(id=>{
   const p=P[id],v=val[id];
   if(v===undefined)return`<div class="c"><small>${p.n}</small><b>–</b><em>Não informado</em></div>`;
   const[c,m]=judge(id,v,mode,val);
@@ -313,8 +327,8 @@ async function freeze(){
 function stamp(){const d=new Date(),z=(n,l=2)=>String(n).padStart(l,'0');return`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}.${z(d.getMilliseconds(),3)}`}
 function csvText(list=rows){
  const k=ORDER;
- const head=['hora local','condicao','marcacao',...k.map(i=>P[i].n+(P[i].u?' ('+P[i].u+')':''))].join(';');
- const body=list.map(r=>[r.t,r.mode,r.mark||'',...k.map(i=>r[i]===undefined?'':i==='03'?fmt(i,r[i]):fmt(i,r[i]).replace('.',','))].join(';'));
+ const head=['hora local','condicao','marcacao',...k.map(i=>P[i].n+(P[i].u?' ('+P[i].u+')':'')),...RAW.map(i=>'bruto 01'+i)].join(';');
+ const body=list.map(r=>[r.t,r.mode,r.mark||'',...k.map(i=>r[i]===undefined?'':i==='03'?fmt(i,r[i]):fmt(i,r[i]).replace('.',',')),...RAW.map(i=>r['raw'+i]||'')].join(';'));
  const notes=[window.dtcText,...info].filter(Boolean).join('\n');
  return (notes?notes.replace(/^/gm,'# ')+'\n':'')+[head,...body].join('\n');
 }
@@ -328,10 +342,10 @@ function fake(c){
  const h=v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,'0').toUpperCase();
  if(c.startsWith('02'))return c==='020200'?'4202000171':'42'+c.slice(2,4)+'00'+({'03':'0200','0C':'1A00','05':'82','0B':'30'}[c.slice(2,4)]||'80');
  if(c.startsWith('AT'))return c==='ATRV'?'14.1V':c==='ATDPN'?'A6':'OK';
- if(c==='0100')return'4100BE3EB811';if(c==='0120')return'412080018001';if(c==='0140')return'414008804000';
+ if(c==='0100')return'4100BE3EB811';if(c==='0120')return'412090018001';if(c==='0140')return'414018904000';
  if(c==='0101')return'410181000000';if(c==='03')return'43010171';if(c==='07')return'4700';
  const r=(1650+Math.random()*80)*4;
- const m={'03':'0200','45':h(12),'49':h(0),'52':h(235),'21':'0020','31':'0150','30':'0C','0C':h(Math.floor(r/256))+h(r%256),'05':h(132),'0F':h(72),'0B':h(47),'06':h(142),'07':h(140),'14':h(Math.random()*180),'15':h(90),'11':h(36),'04':h(60),'0E':h(150),'0D':'00'};
+ const m={'24':'80000000','44':'8000','4C':h(10),'13':'03','03':'0200','45':h(12),'49':h(0),'52':h(235),'21':'0020','31':'0150','30':'0C','0C':h(Math.floor(r/256))+h(r%256),'05':h(132),'0F':h(72),'0B':h(47),'06':h(142),'07':h(140),'14':h(Math.random()*180),'15':h(90),'11':h(36),'04':h(60),'0E':h(150),'0D':'00'};
  return'41'+c.slice(2)+(m[c.slice(2)]||'00');
 }
 $('bCon').onclick=connect;
